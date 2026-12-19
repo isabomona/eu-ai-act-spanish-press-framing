@@ -20,11 +20,7 @@ This project examines how major Spanish newspapers (*El País*, *ABC*, and *La V
 ├── 02_analysis.Rmd                    # Reliability checks, hierarchical clustering & figures
 ├── data/                              # Coded dataset & saved cluster structure (no full texts)
 │   ├── Supplementary_Material_Coding_Workbook.xlsx
-│   ├── cluster_assignment.csv
-│   ├── hc_merge.csv
-│   ├── hc_height.csv
-│   ├── hc_order.csv
-│   └── hc_labels.csv
+│   └── cluster_assignment.csv
 ├── output/
 │   ├── figures/                       # Generated PNG plots (elbow, dendrogram, heatmap, phase trends)
 │   └── tables/                        # Generated CSV summary & cross-tabulation tables
