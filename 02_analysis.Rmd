@@ -1,0 +1,440 @@
+---
+title: "Media Framing of the EU AI Act in the Spanish Press (2021–2025)"
+author: "Rong Wang"
+date: "2026"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    self_contained: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+# Overview
+
+This R Markdown notebook reproduces the quantitative content analysis, intracoder reliability checks (Krippendorff's alpha), hierarchical cluster analysis (Matthes & Kohring, 2008), and visualizations for the MA thesis *Media Framing of the EU AI Act in the Spanish Press (2021–2025)* (University of Amsterdam, 2026).
+
+---
+
+# Step 0: Setup & Configuration
+
+```{r libraries-and-paths}
+# Required packages
+pkgs <- c("readxl", "dplyr", "tidyr", "stringr", "ggplot2", "scales",
+          "irr", "dendextend", "showtext")
+
+missing_pkgs <- pkgs[!pkgs %in% installed.packages()[, "Package"]]
+if (length(missing_pkgs) > 0) {
+  stop("Please install missing packages before running: ",
+       paste(missing_pkgs, collapse = ", "))
+}
+invisible(lapply(pkgs, library, character.only = TRUE))
+
+set.seed(2026)
+
+# Directory structure (relative to project root)
+DATA_DIR <- "data"
+TAB_DIR  <- file.path("output", "tables")
+FIG_DIR  <- file.path("output", "figures")
+
+dir.create(TAB_DIR, recursive = TRUE, showWarnings = FALSE)
+dir.create(FIG_DIR, recursive = TRUE, showWarnings = FALSE)
+
+# Load coding workbook (coded variables only; no copyrighted full texts)
+workbook_path <- file.path(DATA_DIR, "Supplementary_Material_Coding_Workbook.xlsx")
+
+df_raw <- read_excel(workbook_path, sheet = "Coding")
+rw1    <- df_raw %>% filter(.data$reliability_subsample == 1)
+rw2    <- read_excel(workbook_path, sheet = "Reliability_check") %>%
+  filter(.data$A1_coder == "RW2")
+```
+
+```{r plot-theme}
+# Cross-platform font configuration with graceful fallback
+mac_font <- "/System/Library/Fonts/Supplemental/Times New Roman.ttf"
+if (file.exists(mac_font)) {
+  font_add(family = "Times New Roman", regular = mac_font)
+  showtext_auto()
+  BASE_FONT <- "Times New Roman"
+} else {
+  BASE_FONT <- "serif"
+}
+
+theme_set(theme_minimal(base_family = BASE_FONT, base_size = 11))
+
+# Shared frame labels and colour palette
+FRAME_LEVELS <- c(
+  "1 Constraint on Surveillance",
+  "2 Europe's Bid for Leadership",
+  "3 Enforceable Rights Safeguard",
+  "4 Response to Big Tech",
+  "5 Residual"
+)
+FRAME_PALETTE <- c("#d62728", "#9467bd", "#2ca02c", "#1f77b4", "#7f7f7f")
+```
+
+---
+
+# Step 1: Data Preparation & Intracoder Reliability
+
+```{r prepare-binary-matrix}
+# Keep relevant articles only
+df <- df_raw %>% filter(.data$B1_relevant == 1)
+cat("Relevant articles (N):", nrow(df), "\n")
+
+# Helper functions for element presence (C..a) and evaluative direction (C..b)
+a_col <- function(n) grep(paste0("^C", n, "a_"), names(df), value = TRUE)[1]
+b_col <- function(n) grep(paste0("^C", n, "b_"), names(df), value = TRUE)[1]
+b01   <- function(x) ifelse(is.na(x), 0L, as.integer(x == 1))
+
+ELEM <- c(
+  "Commission", "Parliament", "Council", "Trilogue", "Spain Gov", "Spain Presidency",
+  "Other Nat. Gov", "Biometric ID", "Social Surveillance", "Critical Infrastructure",
+  "Law Enforcement", "Privacy", "Discrimination", "Transparency", "Human Oversight",
+  "Democracy", "Economic Impact", "Talent", "Global Race", "Strategic Autonomy",
+  "ChatGPT", "Foundation Models", "Deepfakes", "Copyright", "Labour",
+  "Accountability", "Big Tech", "Civil Society", "Academics", "Unions", "Industries"
+)
+
+# Binary presence matrix (N x 31), used for descriptives and clustering
+P <- sapply(1:31, function(n) b01(df[[a_col(n)]]))
+colnames(P) <- ELEM
+```
+
+```{r krippendorff-alpha}
+# Align paired articles between coding rounds RW1 and RW2
+ids <- intersect(rw1$article_id, rw2$article_id)
+rw1 <- rw1[match(ids, rw1$article_id), ]
+rw2 <- rw2[match(ids, rw2$article_id), ]
+cat("Reliability subsample (paired articles):", length(ids), "\n")
+
+rel_vars <- grep("^(C\\d+[ab]_|B[12]_|D[123]_)", names(rw1), value = TRUE)
+rel_vars <- intersect(rel_vars, names(rw2))
+
+alpha_tbl <- do.call(rbind, lapply(rel_vars, function(v) {
+  m <- rbind(suppressWarnings(as.numeric(rw1[[v]])),
+             suppressWarnings(as.numeric(rw2[[v]])))
+  a <- tryCatch(kripp.alpha(m, method = "nominal")$value, error = function(e) NA_real_)
+  data.frame(
+    variable = v,
+    n_pairs  = sum(complete.cases(t(m))),
+    alpha    = round(a, 3),
+    row.names = NULL
+  )
+}))
+
+alpha_tbl$interpretation <- cut(
+  alpha_tbl$alpha,
+  breaks = c(-Inf, 0.667, 0.80, Inf),
+  labels = c("< 0.667 (weak)", "0.667-0.80 (acceptable)", ">= 0.80 (good)")
+)
+
+print(alpha_tbl)
+cat(sprintf(
+  "\nMean alpha = %.3f | >= 0.80: %d | 0.667-0.80: %d | < 0.667: %d\n",
+  mean(alpha_tbl$alpha, na.rm = TRUE),
+  sum(alpha_tbl$alpha >= 0.80, na.rm = TRUE),
+  sum(alpha_tbl$alpha >= 0.667 & alpha_tbl$alpha < 0.80, na.rm = TRUE),
+  sum(alpha_tbl$alpha < 0.667, na.rm = TRUE)
+))
+
+write.csv(alpha_tbl, file.path(TAB_DIR, "krippendorff_alpha.csv"), row.names = FALSE)
+```
+
+---
+
+# Step 2: Descriptive Statistics
+
+## 2.1 Newspaper and Legislative Phase Distribution
+
+```{r distributions}
+cat("--- Newspaper distribution ---\n")
+print(df %>% count(A4_newspaper) %>% mutate(pct = round(100 * n / sum(n), 1)))
+
+cat("\n--- Phase distribution ---\n")
+print(df %>% count(A6b_phase) %>% mutate(pct = round(100 * n / sum(n), 1)))
+```
+
+## 2.2 Breadth of Framing Elements per Article
+
+```{r element-breadth}
+counts <- list(
+  "Legislative (C1-C7)"   = rowSums(P[, 1:7]),
+  "Issue/value (C8-C26)"  = rowSums(P[, 8:26]),
+  "Stakeholders (C27-C31)" = rowSums(P[, 27:31])
+)
+
+breadth <- do.call(rbind, lapply(names(counts), function(nm) {
+  v <- counts[[nm]]
+  data.frame(
+    group  = nm,
+    mean   = round(mean(v), 2),
+    sd     = round(sd(v), 2),
+    median = median(v),
+    min    = min(v),
+    max    = max(v),
+    row.names = NULL
+  )
+}))
+
+print(breadth)
+write.csv(breadth, file.path(TAB_DIR, "elements_per_article.csv"), row.names = FALSE)
+```
+
+## 2.3 Element Frequency and Evaluative Direction
+
+Direction scale (`C..b`):
+- **Actors (C1–C7):** 1 = Negative, 2 = Positive, 3 = Balanced, 4 = Neutral
+- **Issues & values (C8–C26):** 1 = Threat, 2 = Safeguard, 3 = Mixed, 4 = Neutral
+- **Stakeholders (C27–C31):** 1 = Supports regulation, 2 = Opposes, 3 = Balanced, 4 = Neutral
+
+```{r element-direction}
+direction_table <- function(nums) {
+  do.call(rbind, lapply(nums, function(n) {
+    a <- df[[a_col(n)]]
+    b <- df[[b_col(n)]]
+    present <- which(!is.na(a) & a == 1)
+    np <- length(present)
+    bv <- b[present]
+    data.frame(
+      Element     = ELEM[n],
+      Present_n   = np,
+      Present_pct = round(100 * np / nrow(df), 1),
+      dir1        = round(100 * mean(bv == 1, na.rm = TRUE)),
+      dir2        = round(100 * mean(bv == 2, na.rm = TRUE)),
+      dir3        = round(100 * mean(bv == 3, na.rm = TRUE)),
+      dir4        = round(100 * mean(bv == 4, na.rm = TRUE)),
+      row.names   = NULL
+    )
+  }))
+}
+
+table1A <- direction_table(1:7)
+table1B <- direction_table(8:26)
+table1C <- direction_table(27:31)
+
+write.csv(table1A, file.path(TAB_DIR, "table1A_legislative_actors.csv"), row.names = FALSE)
+write.csv(table1B, file.path(TAB_DIR, "table1B_issue_value.csv"),        row.names = FALSE)
+write.csv(table1C, file.path(TAB_DIR, "table1C_stakeholders.csv"),       row.names = FALSE)
+```
+
+## 2.4 Article-Level Stance (D1), Urgency (D2), and Complexity (D3)
+
+```{r article-level-vars}
+cat("--- Overall stance D1 (1 Support, 2 Critical, 3 Mixed, 4 Neutral) ---\n")
+print(df %>% count(D1_stance) %>% mutate(pct = round(100 * n / sum(n), 1)))
+cat("Urgency (D2 = 1):",    round(100 * mean(b01(df$D2_urgency)), 1), "%\n")
+cat("Complexity (D3 = 1):", round(100 * mean(b01(df$D3_complexity)), 1), "%\n")
+```
+
+---
+
+# Step 3: Frame Identification (Hierarchical Clustering)
+
+## 3.1 Distance Matrix, Ward Linkage, and Elbow Plot
+
+```{r clustering-elbow}
+K  <- 5
+d  <- dist(P, method = "euclidean")
+hc_live <- hclust(d, method = "ward.D2")
+
+agg <- data.frame(k = 2:12, coef = rev(hc_live$height)[1:11])
+p_elbow <- ggplot(agg, aes(k, coef)) +
+  geom_line(colour = "#1f4e79") +
+  geom_point(colour = "#1f4e79", size = 2) +
+  geom_vline(xintercept = K, linetype = 2, colour = "#d62728") +
+  annotate(
+    "text", x = K + 0.15, y = agg$coef[4], hjust = 0, colour = "#d62728",
+    family = BASE_FONT, label = "k = 5: curve flattens here"
+  ) +
+  scale_x_continuous(breaks = 2:12) +
+  labs(
+    title = "Elbow plot for choosing the number of clusters",
+    x = "Number of clusters (k)",
+    y = "Agglomeration coefficient (merge distance)"
+  )
+
+print(p_elbow)
+ggsave(file.path(FIG_DIR, "fig_elbow.png"), p_elbow, width = 6.8, height = 4.4, dpi = 300)
+```
+
+## 3.2 Cluster Assignment (k = 5)
+
+Because binary indicator data contain many tied Euclidean distances, Ward's hierarchical partition can vary slightly across numerical environments. To ensure exact reproducibility of the thesis results, the saved article-level cluster assignment (`cluster_assignment.csv`) and dendrogram structure (`hc_*.csv`) are loaded below.
+
+```{r load-cluster-assignment}
+asg <- read.csv(file.path(DATA_DIR, "cluster_assignment.csv"), stringsAsFactors = FALSE)
+df  <- left_join(df, asg, by = "article_id")
+df$frame <- factor(df$frame, levels = FRAME_LEVELS)
+
+cat("Frame sizes:\n")
+print(table(df$frame))
+```
+
+## 3.3 Visualizations: Dendrogram & Frame Heatmap
+
+```{r dendrogram}
+m  <- as.matrix(read.csv(file.path(DATA_DIR, "hc_merge.csv"), header = FALSE))
+dimnames(m) <- NULL
+h  <- read.csv(file.path(DATA_DIR, "hc_height.csv"), header = FALSE)[[1]]
+o  <- read.csv(file.path(DATA_DIR, "hc_order.csv"),  header = FALSE)[[1]]
+lb <- as.character(read.csv(file.path(DATA_DIR, "hc_labels.csv"), header = FALSE)[[1]])
+
+hc <- structure(
+  list(merge = m, height = h, order = o, labels = lb,
+       method = "ward.D2", dist.method = "euclidean"),
+  class = "hclust"
+)
+
+frame_by_id <- setNames(asg$frame, asg$article_id)
+
+dend <- as.dendrogram(hc)
+dend <- set(dend, "branches_lwd", 0.4)
+dend <- set(dend, "labels", rep("", nleaves(dend)))
+ord  <- order.dendrogram(dend)
+ids  <- hc$labels[ord]
+frm  <- factor(frame_by_id[ids], levels = FRAME_LEVELS)
+
+appear <- unique(as.character(frm))
+grp    <- match(as.character(frm), appear)
+cols   <- FRAME_PALETTE[match(appear, FRAME_LEVELS)]
+dend   <- branches_attr_by_clusters(dend, clusters = grp, values = cols)
+
+png(file.path(FIG_DIR, "fig_dendro_clean.png"), width = 11, height = 4.8, units = "in", res = 300)
+if (BASE_FONT == "Times New Roman") showtext::showtext_begin()
+par(mar = c(6, 4, 3, 1), family = BASE_FONT)
+plot(dend, ylab = "Merge distance (Ward)",
+     main = "Dendrogram of 192 articles (five-cluster solution)")
+abline(h = rev(hc$height)[4], lty = 2, col = "grey40")
+xpos <- seq_along(ord)
+for (L in FRAME_LEVELS) {
+  xs <- xpos[frm == L]
+  if (!length(xs)) next
+  text(mean(xs), par("usr")[3] - 0.4, xpd = NA, cex = 0.7,
+       col = FRAME_PALETTE[match(L, FRAME_LEVELS)],
+       labels = paste0(L, " (n=", sum(frm == L), ")"))
+}
+if (BASE_FONT == "Times New Roman") showtext::showtext_end()
+dev.off()
+```
+
+```{r frame-heatmap}
+long <- as.data.frame(P) %>%
+  mutate(frame = df$frame) %>%
+  pivot_longer(all_of(ELEM), names_to = "element", values_to = "present") %>%
+  group_by(frame, element) %>%
+  summarise(rate = mean(present), .groups = "drop")
+
+peak  <- long %>% group_by(element) %>% slice_max(rate, n = 1, with_ties = FALSE)
+elord <- peak %>% arrange(match(frame, FRAME_LEVELS), desc(rate)) %>% pull(element)
+long$element <- factor(long$element, levels = elord)
+
+p_heat <- ggplot(long, aes(element, frame, fill = rate)) +
+  geom_tile(colour = "white", linewidth = 0.4) +
+  geom_text(
+    data = subset(long, rate >= 0.5),
+    aes(label = round(rate * 100)),
+    family = BASE_FONT, size = 3,
+    colour = ifelse(subset(long, rate >= 0.5)$rate > 0.6, "white", "grey20")
+  ) +
+  scale_fill_gradient(low = "#f7fbff", high = "#2166ac", labels = percent, name = "Presence") +
+  scale_y_discrete(limits = rev) +
+  labs(title = "Frame signature: within-cluster presence of each element", x = NULL, y = NULL) +
+  theme(
+    axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.4, size = 8),
+    panel.grid = element_blank()
+  )
+
+print(p_heat)
+ggsave(file.path(FIG_DIR, "fig_frame_heatmap.png"), p_heat, width = 13, height = 4.4, dpi = 300)
+```
+
+## 3.4 Directional Profile & Prevalence Across Legislative Phases
+
+```{r directional-overlay}
+overlay <- do.call(rbind, lapply(FRAME_LEVELS, function(f) {
+  idxk <- which(df$frame == f)
+  if (!length(idxk)) return(NULL)
+  do.call(rbind, lapply(1:31, function(n) {
+    a <- df[[a_col(n)]][idxk]
+    b <- df[[b_col(n)]][idxk]
+    pres <- which(!is.na(a) & a == 1)
+    if (!length(pres)) return(NULL)
+    bt <- table(factor(b[pres], levels = 1:4))
+    data.frame(
+      frame    = f,
+      element  = ELEM[n],
+      presence = round(100 * length(pres) / length(idxk)),
+      dir1     = as.integer(bt[1]),
+      dir2     = as.integer(bt[2]),
+      dir3     = as.integer(bt[3]),
+      dir4     = as.integer(bt[4]),
+      row.names = NULL
+    )
+  }))
+}))
+
+overlay <- overlay[overlay$presence >= 50, ]
+write.csv(overlay, file.path(TAB_DIR, "frame_directional_overlay.csv"), row.names = FALSE)
+
+profile <- as.data.frame(P) %>%
+  mutate(frame = df$frame) %>%
+  group_by(frame) %>%
+  summarise(n = n(), across(all_of(ELEM), ~ mean(.x)), .groups = "drop")
+write.csv(profile, file.path(TAB_DIR, "cluster_profile.csv"), row.names = FALSE)
+```
+
+```{r frame-by-phase}
+phase_lab <- c("Phase 1\n2021.4-22.10", "Phase 2\n2022.11-23.12", "Phase 3\n2024.1-25.12")
+pd <- df %>%
+  mutate(phase = factor(A6b_phase, levels = 1:3, labels = phase_lab)) %>%
+  count(phase, frame) %>%
+  group_by(phase) %>%
+  mutate(share = n / sum(n)) %>%
+  ungroup()
+
+frame_by_phase <- pd %>%
+  select(frame, phase, n) %>%
+  pivot_wider(names_from = phase, values_from = n, values_fill = 0)
+write.csv(frame_by_phase, file.path(TAB_DIR, "frame_by_phase.csv"), row.names = FALSE)
+
+p_phase <- ggplot(pd, aes(phase, share, fill = frame)) +
+  geom_col(width = 0.65) +
+  scale_fill_manual(values = FRAME_PALETTE, name = NULL) +
+  scale_y_continuous(labels = percent) +
+  labs(title = "Frame prevalence by legislative phase", x = NULL, y = "Share of phase") +
+  theme(legend.position = "bottom") +
+  guides(fill = guide_legend(nrow = 2))
+
+print(p_phase)
+ggsave(file.path(FIG_DIR, "fig_frame_by_phase.png"), p_phase, width = 6.8, height = 5.6, dpi = 300)
+```
+
+---
+
+# Step 4: Cross-Tabulations (Frame x Newspaper x Stance)
+
+```{r crosstabs}
+df <- df %>% mutate(
+  newspaper = recode(as.character(A4_newspaper),
+                     "1" = "El Pais", "2" = "ABC", "3" = "La Vanguardia"),
+  stance    = recode(as.character(D1_stance),
+                     "1" = "Support", "2" = "Critical", "3" = "Mixed", "4" = "Neutral")
+)
+
+fxn <- df %>% count(frame, newspaper) %>% pivot_wider(names_from = newspaper, values_from = n, values_fill = 0)
+fxs <- df %>% count(frame, stance)    %>% pivot_wider(names_from = stance,    values_from = n, values_fill = 0)
+sxn <- df %>% count(stance, newspaper) %>% pivot_wider(names_from = newspaper, values_from = n, values_fill = 0)
+fsn <- df %>% count(frame, stance, newspaper)
+
+write.csv(fxn, file.path(TAB_DIR, "crosstab_frame_x_newspaper.csv"),        row.names = FALSE)
+write.csv(fxs, file.path(TAB_DIR, "crosstab_frame_x_stance.csv"),           row.names = FALSE)
+write.csv(sxn, file.path(TAB_DIR, "crosstab_stance_x_newspaper.csv"),       row.names = FALSE)
+write.csv(fsn, file.path(TAB_DIR, "crosstab_frame_stance_newspaper.csv"),   row.names = FALSE)
+
+cat("Done. All tables saved to", TAB_DIR, "and figures saved to", FIG_DIR, "\n")
+```

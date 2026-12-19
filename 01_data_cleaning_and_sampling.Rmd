@@ -1,0 +1,225 @@
+---
+title: "01. Corpus Extraction & Stratified Sampling"
+author: "Rong Wang"
+date: "2026"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    self_contained: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE, eval = FALSE)
+```
+
+# Overview
+
+This notebook documents the corpus extraction and stratified sampling pipeline for the MA thesis *Media Framing of the EU AI Act in the Spanish Press (2021–2025)* (University of Amsterdam, 2026).
+
+1. **Part 1 (Factiva RTF Extraction):** Parses raw Factiva `.rtf` exports into a structured article metadata table. *(Note: Raw `.rtf` files are excluded from this repository due to Factiva/newspaper copyright restrictions.)*
+2. **Part 2 (Stratified Sampling & Reliability Subsample):** Draws a reproducible stratified random sample across legislative phases and newspapers (`El País`, `ABC`, `La Vanguardia`), plus a 15% intracoder reliability subsample.
+
+---
+
+# Setup
+
+```{r libraries-and-paths}
+pkgs <- c("striprtf", "stringr", "dplyr", "readr", "lubridate", "tidyr")
+missing_pkgs <- pkgs[!pkgs %in% installed.packages()[, "Package"]]
+if (length(missing_pkgs) > 0) {
+  stop("Please install missing packages before running: ",
+       paste(missing_pkgs, collapse = ", "))
+}
+invisible(lapply(pkgs, library, character.only = TRUE))
+
+# Relative project paths
+RAW_DIR            <- file.path("data", "raw_rtf")       # Local only (gitignored)
+DATA_DIR           <- "data"
+POOL_RAW_CSV       <- file.path(DATA_DIR, "sample_pool_raw.csv")
+POOL_CLEAN_CSV     <- file.path(DATA_DIR, "sample_pool_464.csv")
+OUTPUT_SELECTED    <- file.path(DATA_DIR, "selected_for_coding.csv")
+OUTPUT_RELIABILITY <- file.path(DATA_DIR, "reliability_subsample.csv")
+OUTPUT_FULL_POOL   <- file.path(DATA_DIR, "full_pool_marked.csv")
+
+RANDOM_SEED       <- 20260510
+RELIABILITY_RATIO <- 0.15
+```
+
+---
+
+# Part 1: Extract Metadata from Factiva RTF Exports
+
+```{r parse-functions}
+# Split a Factiva RTF export into individual article blocks using document delimiters
+split_articles <- function(lines) {
+  doc_pos  <- which(str_detect(lines, "^Document\\s+"))
+  articles <- vector("list", length(doc_pos))
+  start    <- 1
+
+  for (i in seq_along(doc_pos)) {
+    end <- doc_pos[i]
+    an  <- str_remove(lines[end], "^Document\\s+")
+    articles[[i]] <- list(lines = lines[start:end], an = an)
+    start <- end + 1
+  }
+  articles
+}
+
+# Extract fixed Factiva metadata fields from a single article block
+parse_article <- function(article) {
+  lines    <- article$lines[-length(article$lines)]
+  nonempty <- lines[lines != ""]
+
+  list(
+    section     = nonempty[1],
+    headline    = nonempty[2],
+    author      = nonempty[3],
+    word_count  = as.integer(str_remove_all(str_extract(nonempty[4], "[0-9,]+"), ",")),
+    pub_date    = nonempty[5],
+    source_name = nonempty[6],
+    source_code = nonempty[7],
+    edition     = nonempty[8],
+    page        = nonempty[9],
+    language    = nonempty[10],
+    an          = article$an
+  )
+}
+```
+
+```{r run-extraction}
+rtf_files <- list.files(
+  RAW_DIR,
+  pattern     = "\\.rtf$",
+  full.names  = TRUE,
+  ignore.case = TRUE
+)
+
+all_rows <- list()
+for (f in rtf_files) {
+  lines    <- read_rtf(f, verbose = FALSE)
+  articles <- split_articles(lines)
+  rows     <- lapply(articles, parse_article)
+  all_rows <- c(all_rows, rows)
+}
+
+df_raw_pool <- bind_rows(all_rows)
+write_excel_csv(df_raw_pool, POOL_RAW_CSV)
+cat("Extracted articles:", nrow(df_raw_pool), "\n")
+```
+
+> **Intermediate Cleaning Note:** Between Part 1 and Part 2, the raw extracted metadata (`sample_pool_raw.csv`) undergoes deduplication, newspaper name standardization (`El Pais`, `ABC`, `La Vanguardia`), `article_id` assignment, and legislative phase tagging (`phase_actual` / `phase_filename`), producing the clean sampling frame `sample_pool_464.csv` (*N* = 464).
+
+---
+
+# Part 2: Stratified Random Sampling
+
+## 2.1 Sampling Targets & Seed
+
+```{r sampling-config}
+# Phase 1 (2021.04–2022.10) is coded in full.
+# Phase 2 (2022.11–2023.12) and Phase 3 (2024.01–2025.12) use stratified random sampling.
+P2_TARGETS <- list(
+  "El Pais"       = 29,
+  "ABC"           = 27,
+  "La Vanguardia" = 22
+)
+
+P3_TARGETS <- list(
+  "El Pais"       = 40,
+  "ABC"           = 29,
+  "La Vanguardia" = 23
+)
+
+set.seed(RANDOM_SEED)
+cat("Random seed set to:", RANDOM_SEED, "\n")
+```
+
+## 2.2 Load Sampling Frame & Run Stratified Sampling
+
+```{r run-sampling}
+pool <- read_csv(POOL_CLEAN_CSV, show_col_types = FALSE) %>%
+  mutate(phase = coalesce(as.integer(phase_actual), as.integer(phase_filename)))
+
+cat("Total sampling pool (N):", nrow(pool), "\n")
+print(table(pool$newspaper, pool$phase, useNA = "ifany"))
+
+# Helper function for stratified sampling without replacement
+stratified_sample <- function(data_subset, targets) {
+  result <- list()
+  for (paper in names(targets)) {
+    n_target     <- targets[[paper]]
+    subset_paper <- data_subset %>% filter(newspaper == paper)
+
+    if (nrow(subset_paper) < n_target) {
+      warning(sprintf(
+        "%s has %d articles (< target %d); including all available articles.",
+        paper, nrow(subset_paper), n_target
+      ))
+      n_target <- nrow(subset_paper)
+    }
+
+    selected_idx    <- sample(seq_len(nrow(subset_paper)), size = n_target, replace = FALSE)
+    result[[paper]] <- subset_paper[selected_idx, ]
+  }
+  bind_rows(result)
+}
+
+# Phase 1: Full coding
+p1_selected <- pool %>%
+  filter(phase == 1) %>%
+  mutate(sampling_status = "selected", sampling_strategy = "full_coding")
+
+# Phase 2 & Phase 3: Stratified random sampling
+p2_selected <- stratified_sample(pool %>% filter(phase == 2), P2_TARGETS) %>%
+  mutate(sampling_status = "selected", sampling_strategy = "stratified_random")
+
+p3_selected <- stratified_sample(pool %>% filter(phase == 3), P3_TARGETS) %>%
+  mutate(sampling_status = "selected", sampling_strategy = "stratified_random")
+
+# Combine all phases
+selected <- bind_rows(p1_selected, p2_selected, p3_selected)
+
+cat("\nFinal selected sample (Newspaper x Phase):\n")
+print(table(selected$newspaper, selected$phase))
+
+comparison <- pool %>%
+  count(phase, name = "pool_n") %>%
+  left_join(selected %>% count(phase, name = "selected_n"), by = "phase") %>%
+  mutate(sampling_rate = sprintf("%.1f%%", selected_n / pool_n * 100))
+cat("\nSampling ratio comparison:\n")
+print(comparison)
+```
+
+## 2.3 Draw 15% Intracoder Reliability Subsample & Export
+
+```{r reliability-and-export}
+reliability_n   <- ceiling(nrow(selected) * RELIABILITY_RATIO)
+reliability_idx <- sample(seq_len(nrow(selected)), size = reliability_n, replace = FALSE)
+reliability     <- selected[reliability_idx, ] %>%
+  mutate(reliability_subsample = 1)
+
+selected <- selected %>%
+  mutate(reliability_subsample = if_else(article_id %in% reliability$article_id, 1, 0))
+
+full_pool_marked <- pool %>%
+  left_join(
+    selected %>% select(article_id, sampling_status, sampling_strategy, reliability_subsample),
+    by = "article_id"
+  ) %>%
+  mutate(
+    sampling_status       = coalesce(sampling_status, "not_selected"),
+    sampling_strategy     = coalesce(sampling_strategy, "not_applicable"),
+    reliability_subsample = coalesce(reliability_subsample, 0)
+  )
+
+write_excel_csv(selected,         OUTPUT_SELECTED)
+write_excel_csv(reliability,      OUTPUT_RELIABILITY)
+write_excel_csv(full_pool_marked, OUTPUT_FULL_POOL)
+
+cat("Done. Exported:\n",
+    "1.", OUTPUT_SELECTED,    "(", nrow(selected), "articles)\n",
+    "2.", OUTPUT_RELIABILITY, "(", nrow(reliability), "articles)\n",
+    "3.", OUTPUT_FULL_POOL,   "(", nrow(full_pool_marked), "articles)\n")
+```
